@@ -42,6 +42,7 @@ struct Alarm {
   int    rings;
   int    volume;
   int    delayMinutes;
+  int    delaySeconds;
   bool   light;
   int    lightAlarm;
   bool   active;
@@ -343,6 +344,7 @@ void handleReceivedJSON(String jsonStr, bool viaBLE) {
     int delayMins         = doc["delay_minutes"]   | 0;
     int delaySecs         = doc["delay_seconds"]   | 0;
     timerChimeDelayMs     = (delayMins * 60UL + delaySecs) * 1000UL;
+  
     timerChimesFired      = 0;
     timerFinishedAtMillis = 0;
     DynamicJsonDocument response(512); String output;
@@ -397,6 +399,34 @@ void handleReceivedJSON(String jsonStr, bool viaBLE) {
     serializeJson(response, output);
     sendToTransport(output, viaBLE);
   }
+
+  else if (type == "get_timer") {
+    DynamicJsonDocument response(512); String output;
+    response["type"]="get_timer_response"; response["request_id"]=request_id;
+    response["timestamp"]=getTimestamp(); response["active"]=timerActive; response["paused"]=timerPaused;
+    long remaining=0;
+    if (timerActive) {
+      if (timerPaused) {
+        remaining=(long)(timerPausedRemaining/1000); if(remaining<0)remaining=0;
+      } else {
+        unsigned long elapsed=millis()-timerStartMillis;
+        unsigned long totalSec=timerHours*3600UL+timerMinutes*60UL+timerSeconds;
+        remaining=(long)totalSec-(long)(elapsed/1000UL); if(remaining<0)remaining=0;
+      }
+    }
+    long h=remaining/3600, m=(remaining%3600)/60, s=remaining%60;
+    char buf[16]; snprintf(buf,sizeof(buf),"%02ld:%02ld:%02ld",h,m,s);
+    response["remaining_seconds"]=remaining; response["remaining_time"]=buf;
+    response["hours"]=h; response["minutes"]=m; response["seconds"]=s;
+    response["chimes"]        = timerChimes;
+    response["delay_minutes"] = (timerChimeDelayMs / 1000UL) / 60;
+    response["delay_seconds"] = (timerChimeDelayMs / 1000UL) % 60;
+    response["chimes_fired"]  = timerChimesFired;
+    serializeJson(response, output);
+    sendToTransport(output, viaBLE);
+}
+
+/*
   else if (type == "get_timer") {
     DynamicJsonDocument response(512); String output;
     response["type"]="get_timer_response"; response["request_id"]=request_id;
@@ -417,7 +447,7 @@ void handleReceivedJSON(String jsonStr, bool viaBLE) {
     response["hours"]=h; response["minutes"]=m; response["seconds"]=s;
     serializeJson(response, output);
     sendToTransport(output, viaBLE);
-  }
+  }*/
 
   // â”€â”€ ALARM MODULE â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   else if (type == "add_alarm") {
@@ -430,7 +460,10 @@ void handleReceivedJSON(String jsonStr, bool viaBLE) {
     a.id=newId; a.hour=doc["hour"]; a.minute=doc["minute"];
     a.name=doc["name"]|""; a.rings=doc["rings"]|1; a.volume=doc["volume"]|5;
     a.light=doc["light"]|false; a.lightAlarm=doc["lightAlarm"]|0;
-    a.active=doc["active"]|true; a.delayMinutes=doc["delay"]["minutes"]|0;
+    a.active=doc["active"]|true;
+    a.delayMinutes=doc["delay"]["minutes"]|0;
+    a.delaySeconds=doc["delay"]["seconds"]|0;
+    //  a.delayMinutes=doc["delay"]["minutes"]|0;
     JsonArray d=doc["days"]; for(int i=0;i<7;i++) a.days[i]=d[i]|false;
     saveAlarmsToNVS(); sendResponse(request_id,true,"Alarm added",viaBLE);
   }
@@ -446,7 +479,10 @@ void handleReceivedJSON(String jsonStr, bool viaBLE) {
         if(doc.containsKey("light"))      alarms[i].light=doc["light"];
         if(doc.containsKey("lightAlarm")) alarms[i].lightAlarm=doc["lightAlarm"];
         if(doc.containsKey("active"))     alarms[i].active=doc["active"];
-        if(doc.containsKey("delay"))      alarms[i].delayMinutes=doc["delay"]["minutes"]|alarms[i].delayMinutes;
+       if(doc.containsKey("delay")) {
+    alarms[i].delayMinutes=doc["delay"]["minutes"]|alarms[i].delayMinutes;
+    alarms[i].delaySeconds=doc["delay"]["seconds"]|alarms[i].delaySeconds;
+}
         if(doc.containsKey("days")) { JsonArray d=doc["days"]; for(int j=0;j<7;j++) alarms[i].days[j]=d[j]|alarms[i].days[j]; }
         saveAlarmsToNVS(); sendResponse(request_id,true,"Alarm updated",viaBLE); return;
       }
@@ -697,28 +733,95 @@ void handleReceivedJSON(String jsonStr, bool viaBLE) {
     }
     sendResponse(request_id,false,"Community not found",viaBLE);
   }
-  else if (type == "join_community") {
-    String communityId=doc["id"]|""; String userId=doc["user_id"]|"";
-    if(communityId.length()==0) { sendResponse(request_id,false,"Community ID missing",viaBLE); return; }
-    if(userId.length()==0)      { sendResponse(request_id,false,"user_id missing",viaBLE);       return; }
-    for(int i=0;i<communityCount;i++) {
-      if(communities[i].id==communityId) {
-        if(communities[i].createdBy==userId)      { sendResponse(request_id,false,"Creator cannot join their own community",viaBLE); return; }
-        for(int m=0;m<communities[i].memberCount;m++)
-          if(communities[i].members[m]==userId)   { sendResponse(request_id,false,"User is already a member",viaBLE); return; }
-        if(communities[i].memberCount>=MAX_MEMBERS){ sendResponse(request_id,false,"Community is full",viaBLE); return; }
-        communities[i].members[communities[i].memberCount++]=userId;
+ else if (type == "join_community") {
+    String communityId = doc["id"] | "";
+    String userId      = doc["user_id"] | "";
+
+    if (communityId.length() == 0) { sendResponse(request_id, false, "Community ID missing", viaBLE); return; }
+    if (userId.length() == 0)      { sendResponse(request_id, false, "user_id missing", viaBLE);       return; }
+
+    for (int i = 0; i < communityCount; i++) {
+      if (communities[i].id == communityId) {
+
+        // â”€â”€ CREATOR joining their own community â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        // Creator is implicitly a participant. Instead of rejecting, we
+        // acknowledge and (optionally) schedule the community timer for them.
+        if (communities[i].createdBy == userId) {
+          // Calculate total community duration in seconds for a timer
+          // (only if start_time and end_time are set)
+          bool timerScheduled = false;
+          if (communities[i].startTime.length() > 0 && communities[i].endTime.length() > 0) {
+            int sh, sm, eh, em;
+            if (sscanf(communities[i].startTime.c_str(), "%d:%d", &sh, &sm) == 2 &&
+                sscanf(communities[i].endTime.c_str(),   "%d:%d", &eh, &em) == 2) {
+              long startSec = sh * 3600L + sm * 60L;
+              long endSec   = eh * 3600L + em * 60L;
+              long durSec   = endSec - startSec;
+              if (durSec > 0) {
+                // Start community timer for creator
+                timerActive           = true;
+                timerPaused           = false;
+                timerPausedRemaining  = 0;
+                timerHours            = (int)(durSec / 3600);
+                timerMinutes          = (int)((durSec % 3600) / 60);
+                timerSeconds          = (int)(durSec % 60);
+                timerStartMillis      = millis();
+                timerFinishedNotified = false;
+                timerChimes           = communities[i].breakCount; // chime at each break
+                timerChimeDelayMs     = 0;
+                timerChimesFired      = 0;
+                timerFinishedAtMillis = 0;
+                timerScheduled        = true;
+              }
+            }
+          }
+
+          DynamicJsonDocument response(256); String output;
+          response["type"]         = "join_community_response";
+          response["request_id"]   = request_id;
+          response["timestamp"]    = getTimestamp();
+          response["status"]       = "ok";
+          response["community_id"] = communityId;
+          response["role"]         = "creator";
+          response["message"]      = timerScheduled
+                                       ? "Creator activated community â€” timer started"
+                                       : "Creator is already a participant of this community";
+          response["timer_started"] = timerScheduled;
+          serializeJson(response, output);
+          sendToTransport(output, viaBLE);
+          return;
+        }
+
+        // â”€â”€ REGULAR MEMBER joining â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        for (int m = 0; m < communities[i].memberCount; m++)
+          if (communities[i].members[m] == userId) {
+            sendResponse(request_id, false, "User is already a member", viaBLE);
+            return;
+          }
+        if (communities[i].memberCount >= MAX_MEMBERS) {
+          sendResponse(request_id, false, "Community is full", viaBLE);
+          return;
+        }
+        communities[i].members[communities[i].memberCount++] = userId;
         saveCommunitiesToNVS();
+
         DynamicJsonDocument response(256); String output;
-        response["type"]="join_community_response"; response["request_id"]=request_id;
-        response["timestamp"]=getTimestamp(); response["status"]="ok";
-        response["message"]="Joined community successfully";
-        response["community_id"]=communityId; response["member_count"]=communities[i].memberCount;
-        serializeJson(response,output); sendToTransport(output, viaBLE); return;
+        response["type"]         = "join_community_response";
+        response["request_id"]   = request_id;
+        response["timestamp"]    = getTimestamp();
+        response["status"]       = "ok";
+        response["message"]      = "Joined community successfully";
+        response["community_id"] = communityId;
+        response["member_count"] = communities[i].memberCount;
+        response["role"]         = "member";
+        serializeJson(response, output);
+        sendToTransport(output, viaBLE);
+        return;
       }
     }
-    sendResponse(request_id,false,"Community not found",viaBLE);
+    sendResponse(request_id, false, "Community not found", viaBLE);
   }
+ 
   else {
     sendResponse(request_id,false,"Unknown command type: "+type,viaBLE);
   }
@@ -755,7 +858,9 @@ void sendAllAlarmsResponse(String request_id, bool viaBLE) {
     a["display_hour"]=dh; a["ampm"]=isPM?"PM":"AM"; a["name"]=alarms[i].name;
     a["active"]=alarms[i].active; a["rings"]=alarms[i].rings; a["volume"]=alarms[i].volume;
     a["light"]=alarms[i].light; a["lightAlarm"]=alarms[i].lightAlarm;
-    JsonObject delay=a.createNestedObject("delay"); delay["minutes"]=alarms[i].delayMinutes;
+    JsonObject delay=a.createNestedObject("delay");   
+    delay["minutes"]=alarms[i].delayMinutes;
+    delay["seconds"]=alarms[i].delaySeconds;
     JsonArray d=a.createNestedArray("days"); for(int j=0;j<7;j++) d.add(alarms[i].days[j]);
   }
   String res; serializeJson(doc,res);
@@ -926,7 +1031,7 @@ void fireChime(int chimeNumber, int totalChimes) {
 // BLE CHUNKED NOTIFY
 // =============================================================
 void bleNotifyChunked(const String &payload) {
-  const size_t CHUNK=180;
+  const size_t CHUNK=180; // DO NOT CHANGE TO 512 THIS MIGHT BE CAUSING THE ISSUE
   for(size_t i=0;i<payload.length();i+=CHUNK) {
     pCharacteristic->setValue(payload.substring(i,i+CHUNK).c_str());
     pCharacteristic->notify(); delay(10);
